@@ -5,6 +5,7 @@ import (
 	"crypto/rsa"
 	"math/big"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -64,38 +65,25 @@ func NewJwtAuthenticator() *JWTAuthenticator {
 	return newJWTAuthenticator
 }
 
+// ParsePrincipal resolves the principal from a Bearer token. Any token that is
+// missing, malformed, badly signed or expired resolves to the guest principal
+// instead of failing the request.
 func (j *JWTAuthenticator) ParsePrincipal(req *routingModel.Request) error {
 	if req == nil || req.RawRequest == nil {
 		return routingModel.NewErrorMessage(INVALID_CREDS)
 	}
 
 	authHeader := req.RawRequest.Header.Get("Authorization")
-	if authHeader == "" {
+	if !strings.HasPrefix(authHeader, "Bearer ") {
 		req.SetMetaData("auth.principal", authModel.GuestPrincipal())
 		return nil
 	}
 
-	if len(authHeader) < 7 || authHeader[:7] != "Bearer " {
-		return routingModel.NewErrorMessage(INVALID_CREDS)
-	}
-
-	parsedJwt, err := jwt.ParseSigned(authHeader[7:], j.signatureAlgorithms)
-	if err != nil {
-		return routingModel.NewErrorMessage(INVALID_CREDS)
-	}
-	if len(parsedJwt.Headers[0].KeyID) < 36 {
-		return routingModel.NewErrorMessage(INVALID_CREDS)
-	}
-	kIndex, err := strconv.Atoi(string(parsedJwt.Headers[0].KeyID[36]))
-	if err != nil {
-		return err
-	}
-	var claim JWTClaims
-	err = parsedJwt.
-		Claims(&(j.webKeys[kIndex].Key.(*rsa.PrivateKey).PublicKey), &claim)
-
-	if err != nil {
-		return routingModel.NewErrorMessage(INVALID_CREDS)
+	rawToken := authHeader[len("Bearer "):]
+	claim, ok := j.verify(rawToken)
+	if !ok {
+		req.SetMetaData("auth.principal", authModel.GuestPrincipal())
+		return nil
 	}
 
 	priv := make(map[string]struct{})
@@ -103,16 +91,47 @@ func (j *JWTAuthenticator) ParsePrincipal(req *routingModel.Request) error {
 
 	for _, r := range claim.Roles {
 		role[r] = struct{}{}
-
 	}
 	for _, p := range claim.Privilege {
 		priv[p] = struct{}{}
 	}
 
-	req.SetMetaData("auth.principal", authModel.NewAuthenticatedPrincipal(claim.Subject, authHeader[7:],
-		"Bearer", claim.UserId, priv, role, claim))
+	req.SetMetaData("auth.principal", authModel.NewAuthenticatedPrincipal(claim.Subject, rawToken,
+		"Bearer", claim.UserId, priv, role, *claim))
 
 	return nil
+}
+
+// verify checks the signature, key id, and time-based claims (exp, nbf, iat).
+// It returns false for any token that should be treated as unauthenticated.
+func (j *JWTAuthenticator) verify(rawToken string) (*JWTClaims, bool) {
+	parsedJwt, err := jwt.ParseSigned(rawToken, j.signatureAlgorithms)
+	if err != nil || len(parsedJwt.Headers) == 0 {
+		return nil, false
+	}
+
+	// KeyID is "<uuid (36 chars)><key index digit>", see NewJwtAuthenticator.
+	keyID := parsedJwt.Headers[0].KeyID
+	if len(keyID) < 37 {
+		return nil, false
+	}
+	kIndex, err := strconv.Atoi(keyID[36:37])
+	if err != nil || kIndex < 0 || kIndex >= len(j.webKeys) {
+		return nil, false
+	}
+	rsaKey, ok := j.webKeys[kIndex].Key.(*rsa.PrivateKey)
+	if !ok {
+		return nil, false
+	}
+
+	var claim JWTClaims
+	if err := parsedJwt.Claims(&rsaKey.PublicKey, &claim); err != nil {
+		return nil, false
+	}
+	if err := claim.Claims.ValidateWithLeeway(jwt.Expected{Time: time.Now()}, 0); err != nil {
+		return nil, false
+	}
+	return &claim, true
 }
 
 func (j *JWTAuthenticator) CreateToken(priv, role []string, userId string, userName string) (string, error) {
